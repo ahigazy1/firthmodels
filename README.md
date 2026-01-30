@@ -140,6 +140,29 @@ fields (scikit-survival style).
 Both estimators take a `backend` parameter that can be one of `'auto'` (default), `'numba'`, or `'numpy'`. If `'auto'`, firthmodels auto-detects Numba availability and uses
 it if installed, otherwise numpy/scipy.
 
+### FLIC: Intercept correction for unbiased predictions
+
+Standard Firth regression produces biased predicted probabilities. FLIC (Firth-type Logistic regression with Intercept Correction) corrects this by adjusting the intercept so that the average predicted probability equals the observed event rate.
+
+```python
+model = FirthLogisticRegression(intercept_correction=True).fit(X, y)
+
+# Predictions use the corrected intercept
+model.predict_proba(X)          # Mean predicted prob = observed event rate
+model.flic_intercept_           # The corrected intercept
+
+# Inference still uses standard Firth estimates
+model.intercept_                # Original Firth intercept (for inference)
+model.conf_int()                # Uses Firth model
+```
+
+FLIC is particularly useful for:
+- Rare event prediction (e.g., genomics, case-control studies)
+- When predicted probabilities need to be well-calibrated
+- Meta-analysis where calibrated predictions matter
+
+See Puhr et al. (2017) for details.
+
 ## Estimators
 
 ### scikit-learn compatible API
