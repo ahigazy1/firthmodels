@@ -381,3 +381,138 @@ class TestFirthLogisticRegression:
         np.testing.assert_allclose(model.intercept_, expected_intercept, rtol=1e-5)
         np.testing.assert_allclose(model.loglik_, expected_loglik, rtol=1e-5)
         np.testing.assert_allclose(model.bse_, expected_bse, rtol=1e-5)
+
+
+class TestFLIC:
+    """Tests for FLIC (Firth-type Logistic regression with Intercept Correction)."""
+
+    def test_paper_2x2_table_example(self):
+        """
+        Test against Puhr et al. (2017) paper's 2x2 table example.
+        
+        Table 1 in the paper shows:
+        - x=0: 5 events, 95 non-events (n=100)
+        - x=1: 1 event, 4 non-events (n=5)
+        
+        FLIC predicted probabilities should be approximately:
+        - P(y=1|x=0) ≈ 4.86%
+        - P(y=1|x=1) ≈ 22.82%
+        """
+        # Construct the 2x2 table data
+        X = np.array([[0]] * 100 + [[1]] * 5, dtype=np.float64)
+        y = np.array([1] * 5 + [0] * 95 + [1] + [0] * 4, dtype=np.float64)
+        
+        model = FirthLogisticRegression(intercept_correction=True, backend="numpy")
+        model.fit(X, y)
+        
+        probs = model.predict_proba(np.array([[0], [1]], dtype=np.float64))[:, 1]
+        
+        # Paper reports 4.86% and 22.82%
+        np.testing.assert_allclose(probs[0], 0.0486, atol=0.01)
+        np.testing.assert_allclose(probs[1], 0.2282, atol=0.02)
+
+    def test_average_prob_equals_event_rate(self):
+        """Core FLIC invariant: mean(predicted prob) == mean(y)."""
+        rng = np.random.default_rng(42)
+        X = rng.standard_normal((200, 3))
+        y = (X[:, 0] > rng.standard_normal(200)).astype(np.float64)
+        
+        model = FirthLogisticRegression(intercept_correction=True, backend="numpy")
+        model.fit(X, y)
+        
+        pred_probs = model.predict_proba(X)[:, 1]
+        np.testing.assert_allclose(pred_probs.mean(), y.mean(), atol=1e-6)
+
+    def test_firth_model_unchanged(self):
+        """FLIC should not change Firth estimates (coef_, intercept_, bse_, _cov, loglik_)."""
+        rng = np.random.default_rng(42)
+        X = rng.standard_normal((100, 2))
+        y = (X[:, 0] > 0).astype(np.float64)
+        
+        firth = FirthLogisticRegression(backend="numpy", max_iter=50).fit(X, y)
+        flic = FirthLogisticRegression(intercept_correction=True, backend="numpy", max_iter=50).fit(X, y)
+        
+        # All Firth estimates should be identical
+        np.testing.assert_array_equal(firth.coef_, flic.coef_)
+        np.testing.assert_equal(firth.intercept_, flic.intercept_)
+        np.testing.assert_array_equal(firth.bse_, flic.bse_)
+        np.testing.assert_equal(firth.loglik_, flic.loglik_)
+        np.testing.assert_array_equal(firth._cov, flic._cov)
+        
+        # FLIC intercept should be different
+        assert flic.flic_intercept_ is not None
+        assert flic.flic_intercept_ != flic.intercept_
+
+    def test_with_offset(self):
+        """FLIC should correctly incorporate offset in correction and prediction."""
+        rng = np.random.default_rng(42)
+        X = rng.standard_normal((100, 2))
+        offset = rng.standard_normal(100) * 0.5
+        y = (X[:, 0] + offset > rng.standard_normal(100)).astype(np.float64)
+        
+        model = FirthLogisticRegression(intercept_correction=True, backend="numpy")
+        model.fit(X, y, offset=offset)
+        
+        pred_probs = model.predict_proba(X, offset=offset)[:, 1]
+        np.testing.assert_allclose(pred_probs.mean(), y.mean(), atol=1e-6)
+
+    def test_hessian_guard_rare_events(self):
+        """FLIC should handle extreme rare events without NaN."""
+        X = np.array([[0]] * 1000 + [[1]] * 5, dtype=np.float64)
+        y = np.array([1] + [0] * 999 + [1] + [0] * 4, dtype=np.float64)  # 0.2% rate
+        
+        model = FirthLogisticRegression(intercept_correction=True, backend="numpy")
+        model.fit(X, y)
+        
+        assert np.isfinite(model.flic_intercept_)
+
+    def test_inference_uses_firth(self):
+        """Confidence intervals should use Firth intercept, not FLIC."""
+        rng = np.random.default_rng(42)
+        X = rng.standard_normal((100, 2))
+        y = (X[:, 0] > 0).astype(np.float64)
+        
+        firth = FirthLogisticRegression(backend="numpy", max_iter=50).fit(X, y)
+        flic = FirthLogisticRegression(intercept_correction=True, backend="numpy", max_iter=50).fit(X, y)
+        
+        # Wald CIs should be identical (based on Firth estimates)
+        np.testing.assert_array_equal(
+            firth.conf_int(method="wald"),
+            flic.conf_int(method="wald")
+        )
+
+    def test_no_effect_without_intercept(self):
+        """FLIC should have no effect when fit_intercept=False."""
+        rng = np.random.default_rng(42)
+        X = rng.standard_normal((100, 2))
+        y = (X[:, 0] > 0).astype(np.float64)
+        
+        model = FirthLogisticRegression(
+            intercept_correction=True, fit_intercept=False, backend="numpy"
+        )
+        model.fit(X, y)
+        
+        assert model.flic_intercept_ is None
+
+    @pytest.mark.parametrize("backend", ["numpy", "numba"])
+    def test_backends_match(self, backend):
+        """NumPy and Numba backends should produce the same FLIC intercept."""
+        pytest.importorskip("numba")
+        
+        rng = np.random.default_rng(42)
+        X = rng.standard_normal((100, 3))
+        y = (X[:, 0] > rng.standard_normal(100)).astype(np.float64)
+        
+        model_numpy = FirthLogisticRegression(
+            intercept_correction=True, backend="numpy"
+        ).fit(X, y)
+        model_numba = FirthLogisticRegression(
+            intercept_correction=True, backend="numba"
+        ).fit(X, y)
+        
+        np.testing.assert_allclose(
+            model_numpy.flic_intercept_,
+            model_numba.flic_intercept_,
+            rtol=1e-8
+        )
+

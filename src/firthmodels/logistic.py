@@ -81,6 +81,12 @@ class FirthLogisticRegression(ClassifierMixin, BaseEstimator):
         Weight of the Firth penalty term. The default 0.5 corresponds to the standard
         Firth bias reduction method (Firth, 1993), equivalent to using Jeffreys'
         invariant prior. Set to 0 for unpenalized maximum likelihood estimation.
+    intercept_correction : bool, default=False
+        If True, applies FLIC (Firth-type Logistic regression with Intercept
+        Correction) which adjusts the intercept to make predicted probabilities
+        unbiased. The average predicted probability will equal the observed
+        event rate. Non-intercept coefficients remain unchanged from standard
+        Firth. See Puhr et al. (2017).
 
     Attributes
     ----------
@@ -90,6 +96,9 @@ class FirthLogisticRegression(ClassifierMixin, BaseEstimator):
         The coefficients of the features.
     intercept_ : float
         Fitted intercept. Set to 0.0 if `fit_intercept=False`.
+    flic_intercept_ : float or None
+        FLIC-corrected intercept used for predictions. Only present when
+        `intercept_correction=True`. None otherwise.
     loglik_ : float
         Fitted penalized log-likelihood.
     n_iter_ : int
@@ -122,6 +131,10 @@ class FirthLogisticRegression(ClassifierMixin, BaseEstimator):
     Heinze G, Schemper M (2002). A solution to the problem of separation in logistic
     regression. Statistics in Medicine 21: 2409-2419.
 
+    Puhr R, Heinze G, Nold M, Lusa L, Geroldinger A (2017). Firth's logistic
+    regression with rare events: accurate effect estimates AND predictions?
+    Statistics in Medicine 36: 2302-2317.
+
     Mbatchou J et al. (2021). Computationally efficient whole-genome regression for
     quantitative and binary traits. Nature Genetics 53, 1097-1103.
 
@@ -148,6 +161,7 @@ class FirthLogisticRegression(ClassifierMixin, BaseEstimator):
         xtol: float = 1e-4,
         fit_intercept: bool = True,
         penalty_weight: float = 0.5,
+        intercept_correction: bool = False,
     ) -> None:
         self.solver = solver
         self.max_iter = max_iter
@@ -158,6 +172,7 @@ class FirthLogisticRegression(ClassifierMixin, BaseEstimator):
         self.fit_intercept = fit_intercept
         self.penalty_weight = penalty_weight
         self.backend = backend
+        self.intercept_correction = intercept_correction
 
     def __sklearn_tags__(self) -> Tags:
         tags = super().__sklearn_tags__()
@@ -232,6 +247,9 @@ class FirthLogisticRegression(ClassifierMixin, BaseEstimator):
                     f"number of samples ({X.shape[0]})"
                 )
 
+        # Save reference to features-only X for FLIC computation
+        X_features = X
+        
         if self.fit_intercept:
             X = np.column_stack([X, np.ones(X.shape[0])])
 
@@ -374,6 +392,13 @@ class FirthLogisticRegression(ClassifierMixin, BaseEstimator):
         ] = {}
 
         self._workspace = workspace
+        
+        # FLIC: Compute corrected intercept for unbiased predictions
+        if self.intercept_correction and self.fit_intercept:
+            self._compute_flic_intercept(X_features, y, sample_weight, offset)
+        else:
+            self.flic_intercept_ = None
+        
         return self
 
     def lrt(
@@ -720,22 +745,132 @@ class FirthLogisticRegression(ClassifierMixin, BaseEstimator):
             intercept_idx=n_coefs if self.fit_intercept else None,
         )
 
+    def _compute_flic_intercept(
+        self,
+        X: NDArray[np.float64],
+        y: NDArray[np.float64],
+        sample_weight: NDArray[np.float64],
+        offset: NDArray[np.float64],
+    ) -> None:
+        """
+        Compute FLIC-corrected intercept for unbiased predictions.
+        
+        The FLIC intercept is the MLE intercept when the Firth linear predictors
+        (excluding intercept) are used as a fixed offset.
+        """
+        ws = self._workspace
+        
+        # Compute eta = X @ coef + offset (using workspace buffer)
+        np.dot(X, self.coef_, out=ws.eta)
+        np.add(ws.eta, offset, out=ws.eta)
+        
+        # Dispatch to backend
+        if self._resolve_backend() == "numba":
+            from firthmodels._numba.logistic import fit_flic_intercept
+            gamma = fit_flic_intercept(y, ws.eta, sample_weight)
+        else:
+            gamma = self._fit_flic_intercept_numpy(y, ws.eta, sample_weight)
+        
+        self.flic_intercept_ = float(gamma)
+
+    def _fit_flic_intercept_numpy(
+        self,
+        y: NDArray[np.float64],
+        eta: NDArray[np.float64],
+        sample_weight: NDArray[np.float64],
+    ) -> float:
+        """
+        NumPy implementation of FLIC intercept optimization.
+        
+        Solves: find gamma such that sum(w * (y - sigmoid(gamma + eta))) = 0
+        Uses Newton-Raphson with Brent's method fallback for flat likelihood.
+        """
+        from scipy.optimize import brentq
+        
+        # Initialize with weighted log-odds
+        y_bar = np.average(y, weights=sample_weight)
+        y_bar = np.clip(y_bar, 1e-10, 1 - 1e-10)
+        gamma = np.log(y_bar / (1.0 - y_bar))
+        
+        for _ in range(25):
+            p = expit(gamma + eta)
+            grad = np.dot(sample_weight, y - p)
+            hess = -np.dot(sample_weight, p * (1 - p))
+            
+            if abs(grad) < 1e-10:
+                return gamma
+            
+            if abs(hess) < 1e-12:
+                # Flat likelihood - fallback to Brent's method
+                def grad_fn(g: float) -> float:
+                    return np.dot(sample_weight, y - expit(g + eta))
+                try:
+                    return brentq(grad_fn, gamma - 20, gamma + 20)
+                except ValueError:
+                    # Root outside brackets (perfect separation)
+                    return gamma
+            
+            gamma -= grad / hess
+        
+        return gamma
+
+
+    def _get_intercept(self) -> float:
+        """Return FLIC intercept if available, else standard Firth intercept."""
+        if hasattr(self, "flic_intercept_") and self.flic_intercept_ is not None:
+            return self.flic_intercept_
+        return self.intercept_
+
     def decision_function(
         self,
         X: ArrayLike,
+        offset: ArrayLike | None = None,
     ) -> NDArray[np.float64]:
-        """Return linear predictor."""
+        """
+        Return linear predictor.
+        
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Feature matrix.
+        offset : array-like of shape (n_samples,), default=None
+            Fixed offset added to linear predictor.
+            
+        Returns
+        -------
+        scores : ndarray of shape (n_samples,)
+            Linear predictor values.
+        """
         check_is_fitted(self)
         X = validate_data(self, X, dtype=np.float64, reset=False)
         X = cast(NDArray[np.float64], X)  # for mypy
-        return X @ self.coef_ + self.intercept_
+        result = X @ self.coef_ + self._get_intercept()
+        if offset is not None:
+            offset = np.asarray(offset, dtype=np.float64)
+            result = result + offset
+        return result
 
     def predict_proba(
         self,
         X: ArrayLike,
+        offset: ArrayLike | None = None,
     ) -> NDArray[np.float64]:
-        """Return class probabilities."""
-        scores = self.decision_function(X)
+        """
+        Return class probabilities.
+        
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Feature matrix.
+        offset : array-like of shape (n_samples,), default=None
+            Fixed offset added to linear predictor.
+            
+        Returns
+        -------
+        proba : ndarray of shape (n_samples, 2)
+            Class probabilities. Column 0 is P(y=0), column 1 is P(y=1).
+        """
+        scores = self.decision_function(X, offset=offset)
         p1 = expit(scores)
         return np.column_stack([1 - p1, p1])
 

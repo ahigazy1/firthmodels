@@ -63,6 +63,82 @@ def max_abs(vec: NDArray[np.float64]) -> float:
 
 
 @njit(fastmath=True, cache=True)
+def fit_flic_intercept(
+    y: NDArray[np.float64],
+    eta: NDArray[np.float64],
+    sample_weight: NDArray[np.float64],
+    max_iter: int = 25,
+    tol: float = 1e-10,
+) -> float:
+    """
+    JIT-compiled FLIC intercept optimization.
+    
+    Solves: find gamma such that sum(w * (y - sigmoid(gamma + eta))) = 0
+    
+    Parameters
+    ----------
+    y : ndarray of shape (n,)
+        Binary outcome.
+    eta : ndarray of shape (n,)
+        Pre-computed linear predictor = X @ coef + offset.
+    sample_weight : ndarray of shape (n,)
+        Sample weights.
+    max_iter : int
+        Maximum Newton iterations.
+    tol : float
+        Gradient convergence tolerance.
+        
+    Returns
+    -------
+    gamma : float
+        FLIC-corrected intercept.
+    """
+    n = y.shape[0]
+    
+    # Initialize with weighted log-odds
+    sum_w = 0.0
+    sum_wy = 0.0
+    for i in range(n):
+        sum_w += sample_weight[i]
+        sum_wy += sample_weight[i] * y[i]
+    
+    y_bar = sum_wy / sum_w if sum_w > 0.0 else 0.5
+    if y_bar < 1e-10:
+        y_bar = 1e-10
+    if y_bar > 1.0 - 1e-10:
+        y_bar = 1.0 - 1e-10
+    gamma = np.log(y_bar / (1.0 - y_bar))
+    
+    # Newton-Raphson with fused gradient/Hessian computation
+    for _ in range(max_iter):
+        grad = 0.0
+        hess = 0.0
+        
+        for i in range(n):
+            val = gamma + eta[i]
+            # Inline expit for performance
+            if val >= 0.0:
+                p = 1.0 / (1.0 + np.exp(-val))
+            else:
+                z = np.exp(val)
+                p = z / (1.0 + z)
+            
+            w_i = sample_weight[i]
+            grad += w_i * (y[i] - p)
+            hess -= w_i * p * (1.0 - p)
+        
+        if abs(grad) < tol:
+            break
+        if abs(hess) < 1e-12:
+            # Flat likelihood - return current estimate
+            break
+        
+        gamma -= grad / hess
+    
+    return gamma
+
+
+@njit(fastmath=True, cache=True)
 def compute_logistic_quantities(
     X: NDArray[np.float64],
     y: NDArray[np.float64],
